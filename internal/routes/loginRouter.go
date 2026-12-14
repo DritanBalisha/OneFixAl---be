@@ -73,6 +73,7 @@ func SetupRouter() *gin.Engine {
 		// User
 		protected.GET("/me", api.GetProfile)
 		protected.POST("/set-role", api.SetRole)
+		protected.DELETE("/auth/delete-account", api.DeleteAccount)
 
 		// Technician profile
 		protected.PUT(
