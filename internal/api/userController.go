@@ -195,6 +195,8 @@ func DeleteAccount(c *gin.Context) {
 	// Adjust table names to match your actual models
 	db.DB.Where("user_id = ?", userID).Delete(&models.TechnicianProfile{})
 	db.DB.Where("user_id = ?", userID).Delete(&models.OTPCode{})
+	db.DB.Where("technician_id = ?", userID).Delete(&models.WorkingHours{})
+	db.DB.Where("technician_id = ?", userID).Delete(&models.TimeOff{})
 	// Cancel any active bookings this user owns (as client or technician)
 	db.DB.Model(&models.Booking{}).
 		Where("(customer_id = ? OR technician_id = ?) AND status NOT IN (?)",
