@@ -63,7 +63,9 @@ func SetupRouter() *gin.Engine {
 		// Public reads
 		public.GET("/users/:id", api.GetUserByID)
 		public.GET("/technicians", api.GetTechniciansHandler)
-		public.GET("/availability/:id", api.GetAvailabilityByTechnicianID)
+
+		// Free, bookable time slots for the next N days (replaces /availability/:id)
+		public.GET("/technicians/:id/slots", api.GetTechnicianSlots)
 	}
 
 	// ── PROTECTED ROUTES ─────────────────────────────────────────
@@ -73,6 +75,8 @@ func SetupRouter() *gin.Engine {
 		// User
 		protected.GET("/me", api.GetProfile)
 		protected.POST("/set-role", api.SetRole)
+
+		// Delete account (requires password in request body)
 		protected.DELETE("/auth/delete-account", api.DeleteAccount)
 
 		// Technician profile
@@ -88,33 +92,18 @@ func SetupRouter() *gin.Engine {
 			api.GetTechnicianProfile,
 		)
 
-		// Availability
-		protected.POST(
-			"/availability",
-			middleware.RoleMiddleware("technician"),
-			api.CreateAvailability,
-		)
+		// Schedule: weekly working hours + days off (replaces the old /availability routes)
+		protected.GET("/schedule", middleware.RoleMiddleware("technician"), api.GetMySchedule)
+		protected.PUT("/schedule", middleware.RoleMiddleware("technician"), api.SaveMySchedule)
 
-		protected.GET("/availability", api.GetAvailability)
+		protected.GET("/time-off", middleware.RoleMiddleware("technician"), api.GetMyTimeOff)
+		protected.POST("/time-off", middleware.RoleMiddleware("technician"), api.AddTimeOff)
+		protected.DELETE("/time-off/:id", middleware.RoleMiddleware("technician"), api.DeleteTimeOff)
 
-		protected.PUT(
-			"/availability/:id",
-			middleware.RoleMiddleware("technician"),
-			api.UpdateAvailability,
-		)
-		
-		protected.DELETE("/bookings/:id", api.DeleteBooking)
-
-		protected.DELETE(
-			"/availability/:id",
-			middleware.RoleMiddleware("technician"),
-			api.DeleteAvailability,
-		)
-
-		// Bookings
+		// Bookings — clients AND technicians can book (never themselves; checked in the handler)
 		protected.POST(
 			"/bookings",
-			middleware.RoleMiddleware("client"),
+			middleware.RoleMiddleware("client", "technician"),
 			api.CreateBooking,
 		)
 
@@ -125,15 +114,18 @@ func SetupRouter() *gin.Engine {
 			middleware.RoleMiddleware("technician"),
 			api.GetTechnicianBookings,
 		)
+
+		protected.DELETE("/bookings/:id", api.DeleteBooking)
+
 		// Booking price flow
-protected.POST("/bookings/:id/set-price",
-    middleware.RoleMiddleware("technician"),
-    api.SetBookingPrice,
-)
-protected.POST("/bookings/:id/accept-price",
-    middleware.RoleMiddleware("client"),
-    api.AcceptBookingPrice,
-)
+		protected.POST("/bookings/:id/set-price",
+			middleware.RoleMiddleware("technician"),
+			api.SetBookingPrice,
+		)
+		protected.POST("/bookings/:id/accept-price",
+			middleware.RoleMiddleware("client", "technician"),
+			api.AcceptBookingPrice,
+		)
 
 		protected.PUT("/bookings/:id/status", api.UpdateBookingStatus)
 	}
