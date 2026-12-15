@@ -35,6 +35,8 @@ func main() {
 		&models.Availability{},
 		&models.Notification{},
 		&models.OTPCode{},
+		&models.WorkingHours{}, 
+		&models.TimeOff{},
 	)
 	if err != nil {
 		log.Fatalf("❌ Failed to run migrations: %v", err)
