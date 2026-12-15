@@ -18,8 +18,19 @@ type UpdateBookingStatusInput struct {
 
 func UpdateBookingStatus(c *gin.Context) {
 	id := c.Param("id") // booking ID
-	var input UpdateBookingStatusInput
 
+	userIDVal, exists := c.Get("userID")
+	if !exists {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
+	uid, ok := userIDVal.(uint)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid user ID"})
+		return
+	}
+
+	var input UpdateBookingStatusInput
 	if err := c.ShouldBindJSON(&input); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid input"})
 		return
@@ -31,19 +42,66 @@ func UpdateBookingStatus(c *gin.Context) {
 		return
 	}
 
-	booking.Status = input.Status
-	db.DB.Save(&booking)
+	// Only the two people on this booking can change it.
+	// Who is "customer" and who is "technician" is decided per booking,
+	// not by account role (a technician can also be a customer elsewhere).
+	isCustomer := booking.CustomerID == uid
+	isTechnician := booking.TechnicianID == uid
+	if !isCustomer && !isTechnician {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Not your booking"})
+		return
+	}
 
-	// 🔓 If cancelled, free the slot again
-	if input.Status == "cancelled" {
+	if booking.Status == "completed" || booking.Status == "cancelled" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "This booking is already closed"})
+		return
+	}
+
+	switch input.Status {
+	case "cancelled":
+		// either side may cancel
+	case "in_progress":
+		if !isTechnician || booking.Status != "confirmed" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Only the technician can start a confirmed job"})
+			return
+		}
+	case "completed":
+		if !isTechnician || booking.Status != "in_progress" {
+			c.JSON(http.StatusForbidden, gin.H{"error": "Only the technician can complete a job in progress"})
+			return
+		}
+	default:
+		// "confirmed" is only reachable through POST /bookings/:id/accept-price
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid status"})
+		return
+	}
+
+	booking.Status = input.Status
+	if err := db.DB.Save(&booking).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update booking"})
+		return
+	}
+
+	// Cancelling frees the time automatically (slots are computed from active bookings).
+	// Only old-style bookings still hold a legacy slot that needs releasing.
+	if input.Status == "cancelled" && booking.AvailabilityID != nil {
 		db.DB.Model(&models.Availability{}).
-			Where("id = ?", booking.AvailabilityID).
+			Where("id = ?", *booking.AvailabilityID).
 			Update("is_booked", false)
 	}
 
-	// if Confirmed
-	if input.Status == "confirmed" {
-		websocket.SendNotification(booking.CustomerID, "Your booking has been confirmed!")
+	// Notify the other person on the booking
+	other := booking.CustomerID
+	if isCustomer {
+		other = booking.TechnicianID
+	}
+	switch input.Status {
+	case "cancelled":
+		websocket.SendNotification(other, "A booking was cancelled.")
+	case "in_progress":
+		websocket.SendNotification(other, "Your technician has started the job.")
+	case "completed":
+		websocket.SendNotification(other, "Your job has been marked as completed.")
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -54,19 +112,14 @@ func UpdateBookingStatus(c *gin.Context) {
 
 func GetMyBookings(c *gin.Context) {
 	userID, _ := c.Get("userID")
-	role, _ := c.Get("role") // You can add role in your AuthMiddleware
 
+	// Everything the user is part of: bookings they made as a customer
+	// AND jobs booked with them as a technician.
 	var bookings []models.Booking
-
-	query := db.DB.Model(&models.Booking{})
-
-	if role == "technician" {
-		query = query.Where("technician_id = ?", userID)
-	} else {
-		query = query.Where("customer_id = ?", userID)
-	}
-
-	if err := query.Find(&bookings).Error; err != nil {
+	if err := db.DB.
+		Where("customer_id = ? OR technician_id = ?", userID, userID).
+		Order("created_at DESC").
+		Find(&bookings).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load bookings"})
 		return
 	}
