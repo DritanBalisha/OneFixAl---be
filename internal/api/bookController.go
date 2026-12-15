@@ -17,20 +17,22 @@ const PlatformFeePercent = 2
 const BookingFeePercent  = 10
 
 type CreateBookingRequest struct {
-	TechnicianID   uint    `json:"technician_id"`
-	AvailabilityID uint    `json:"availability_id"`
-	LocationLat    float64 `json:"location_lat"`
-	LocationLon    float64 `json:"location_lon"`
-	Description    string  `json:"description"`
-	// ✅ No job_price here anymore — technician sets it
+	TechnicianID uint    `json:"technician_id"`
+	Date         string  `json:"date"`       // "2026-12-16"
+	StartTime    string  `json:"start_time"` // "10:00" — must be one of the free slots for that date
+	LocationLat  float64 `json:"location_lat"`
+	LocationLon  float64 `json:"location_lon"`
+	Description  string  `json:"description"`
+	// ✅ No job_price here — the technician sets it
 }
 
 func CreateBooking(c *gin.Context) {
-	userID, exists := c.Get("userID")
+	userIDVal, exists := c.Get("userID")
 	if !exists {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
 		return
 	}
+	userID := userIDVal.(uint)
 
 	var req CreateBookingRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -38,7 +40,8 @@ func CreateBooking(c *gin.Context) {
 		return
 	}
 
-	if userID.(uint) == req.TechnicianID {
+	// Clients and technicians can both book, but nobody can book themselves
+	if userID == req.TechnicianID {
 		c.JSON(http.StatusForbidden, gin.H{"error": "You cannot book your own service"})
 		return
 	}
@@ -48,21 +51,49 @@ func CreateBooking(c *gin.Context) {
 		return
 	}
 
-	var slot models.Availability
-	if err := db.DB.First(&slot, req.AvailabilityID).Error; err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Slot not found"})
+	// The person being booked must actually be a technician
+	var tech models.User
+	if err := db.DB.First(&tech, req.TechnicianID).Error; err != nil || tech.Role != "technician" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Technician not found"})
 		return
 	}
 
-	if slot.IsBooked {
-		c.JSON(http.StatusConflict, gin.H{"error": "This time slot is already booked"})
+	// Date must be valid and inside the booking window
+	day, err := time.ParseInLocation("2006-01-02", req.Date, appLocation)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid date"})
 		return
 	}
+	today := startOfDay(time.Now())
+	if day.Before(today) || day.After(today.AddDate(0, 0, bookingHorizonDays)) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Pick a date within the next 30 days"})
+		return
+	}
+
+	// The requested time must be one of the technician's currently free slots
+	var chosen *SlotRange
+	for _, s := range freeSlotsForDate(req.TechnicianID, day) {
+		if s.Start == req.StartTime {
+			s := s
+			chosen = &s
+			break
+		}
+	}
+	if chosen == nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "That time is no longer available. Please pick another."})
+		return
+	}
+
+	startMin, _ := hhmmToMinutes(chosen.Start)
+	dateStr := day.Format("2006-01-02")
 
 	booking := models.Booking{
-		CustomerID:     userID.(uint),
+		CustomerID:     userID,
 		TechnicianID:   req.TechnicianID,
-		AvailabilityID: req.AvailabilityID,
+		BookingDate:    dateStr,
+		StartTime:      chosen.Start,
+		EndTime:        chosen.End,
+		Timeslot:       time.Date(day.Year(), day.Month(), day.Day(), startMin/60, startMin%60, 0, 0, appLocation),
 		LocationLat:    req.LocationLat,
 		LocationLon:    req.LocationLon,
 		Description:    req.Description,
@@ -76,26 +107,33 @@ func CreateBooking(c *gin.Context) {
 		CreatedAt:      time.Now(),
 	}
 
+	// A unique index on (technician, date, start time) for active bookings
+	// is the last line of defence if two people book the same slot at once.
 	if err := db.DB.Create(&booking).Error; err != nil {
+		if isDuplicateKeyError(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "Someone just booked that time. Please pick another."})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create booking"})
 		return
 	}
 
-	slot.IsBooked = true
-	db.DB.Save(&slot)
-
-	// Notify technician by email
+	// Notify technician
 	var customer models.User
 	var technician models.User
 	db.DB.First(&customer, booking.CustomerID)
 	db.DB.First(&technician, booking.TechnicianID)
 
+	websocket.SendNotification(booking.TechnicianID, fmt.Sprintf(
+		"New booking request from %s for %s at %s.", customer.Name, dateStr, chosen.Start,
+	))
+
 	go sendEmail(
 		technician.Email,
 		"OneFixAL - New Booking Request",
 		fmt.Sprintf(
-			"New booking from %s!\n\nProblem: %s\n\nLog in to set your price and accept or decline.",
-			customer.Name, booking.Description,
+			"New booking from %s!\n\nWhen: %s, %s-%s\nProblem: %s\n\nLog in to set your price and accept or decline.",
+			customer.Name, dateStr, chosen.Start, chosen.End, booking.Description,
 		),
 	)
 
